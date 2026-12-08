@@ -1,11 +1,12 @@
 """High-level Stage 1 preprocessing helpers."""
 
 from pathlib import Path
-from typing import List, Optional
+from tempfile import TemporaryDirectory
+from typing import List, Mapping, Optional, Sequence
 
-from .tile_split import tile_experiment
+from .tile_split import _publish_fov_products, tile_slide
 from .channel_extract import (
-    extract_channels_experiment,
+    extract_channels_slide,
     print_channel_metadata,
     resolve_channel_names,
 )
@@ -54,8 +55,11 @@ def run_signal_preparation_pipeline(
     slide_suffix: str = ".ome.tif",
     tile_size: int = 1024,
     overlap: int = 102,
-    tissue_threshold: float = 10.0,
+    *,
+    min_dapi_fraction: float = 0.01,
+    dapi_channel_index: Optional[int] = None,
     normalize: bool = True,
+    channel_mins_by_slide: Optional[Mapping[str, Sequence[float]]] = None,
 ) -> None:
     """
     Run the full Stage 1 preprocessing path from raw slide to Cellpose input.
@@ -64,6 +68,11 @@ def run_signal_preparation_pipeline(
     user can review the OME channel order before filling CHANNEL_NAMES.
     If the channel list is shorter than the raw image channel count, only the
     leading channels are exported and trailing channels are ignored.
+    Keep a FOV when at least min_dapi_fraction of its in-slide pixels have
+    DAPI above the slide's DAPI background (default fraction 0.01, background 0).
+    Set dapi_channel_index to override DAPI identification from OME metadata.
+    channel_mins_by_slide maps slide names without slide_suffix to backgrounds
+    in source channel order, subtracted from every channel of each retained FOV.
     """
     base_dir = Path(base_dir)
     raw_slides = _get_raw_slides(base_dir, slide_suffix)
@@ -77,28 +86,25 @@ def run_signal_preparation_pipeline(
     for idx, name in enumerate(resolved_channel_names):
         print(f"  Channel {idx}: {name}")
 
-    print("==== Stage 1C | Tile whole-slide images into tissue-rich FOVs ====")
-    tile_experiment(
-        experiment_dir=str(base_dir),
-        suffix=slide_suffix,
-        tile_size=tile_size,
-        overlap=overlap,
-        tissue_threshold=tissue_threshold,
-    )
+    samples = {p.name.removesuffix(slide_suffix): p for p in raw_slides}
+    if channel_mins_by_slide is not None and samples.keys() != channel_mins_by_slide.keys():
+        raise ValueError("Channel minima must be supplied for exactly the input slides")
 
-    print("==== Stage 1D | Split each tiled FOV into named marker images ====")
-    extract_channels_experiment(
-        experiment_dir=str(base_dir),
-        channel_names=resolved_channel_names,
-    )
-
-    print("==== Stage 1E | Build Cellpose-ready nuclear and membrane composites ====")
-    for sample_dir in sorted(base_dir.iterdir()):
-        if sample_dir.is_dir() and (sample_dir / "image_data").exists():
-            print(f"==== Start processing sample folder: {sample_dir.name} ====")
-            prepare_cellpose_inputs(
-                base_dir=str(sample_dir),
-                nuclear_markers=nuclear_markers,
-                membrane_markers=membrane_markers,
-                normalize=normalize,
+    for sample, source in samples.items():
+        minima = None if channel_mins_by_slide is None else channel_mins_by_slide[sample]
+        # Preserve the sample directory used by the original uncorrected tiler.
+        slide_name = source.name.split(".")[0] if minima is None else sample
+        with TemporaryDirectory(dir=base_dir, prefix=".prepare-fovs-") as work:
+            staged_slide = Path(work) / slide_name
+            coords = tile_slide(
+                source, work, tile_size, overlap,
+                min_dapi_fraction=min_dapi_fraction, dapi_channel_index=dapi_channel_index,
+                channel_mins=minima, slide_name=slide_name,
             )
+            if coords.empty:
+                raise ValueError(f"{sample}: no FOVs passed min_dapi_fraction={min_dapi_fraction}")
+            extract_channels_slide(staged_slide, resolved_channel_names)
+            prepare_cellpose_inputs(staged_slide, nuclear_markers, membrane_markers, normalize=normalize)
+            _publish_fov_products(staged_slide, base_dir / slide_name, (
+                "Tiles", "image_data", "segmentation/cellpose_input", "fov_coordinates.csv",
+            ))

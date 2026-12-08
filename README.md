@@ -100,6 +100,15 @@ When defining `cell_type_rules`, place more specific classes before broader pare
 
 ## Quick Start
 
+Stage 1 keeps a FOV when at least `min_dapi_fraction` of its in-slide pixels
+have DAPI intensity strictly above background. The default is `0.01` (1%).
+Use `0.001` for 0.1% or `0` to keep every FOV. Edge padding is excluded.
+DAPI is identified from the OME channel names, or you can pass its zero-based
+`dapi_channel_index`. A single-channel image uses its only channel.
+The example below uses zero background. For measured backgrounds, pass
+`channel_mins` to `tile_slide` or `channel_mins_by_slide` to
+`run_signal_preparation_pipeline`, in acquisition order for each slide.
+
 ```python
 import comet
 
@@ -109,6 +118,7 @@ comet.tile_experiment(
     suffix=".ome.tif",
     tile_size=1024,
     overlap=102,
+    min_dapi_fraction=0.01,  # 1% (default)
 )
 
 # Step 2: Extract channels (check channel order first)
